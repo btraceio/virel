@@ -134,10 +134,13 @@ Pool rules the proposal would carry (all still to resolve):
 - Reader visibility: definitions MAY be committed after the events that
   reference them (forward pool references, ratified from early-adopter
   feedback; spec §4.4/§5.4). A definition must still land in the same chunk
-  — the final snapshot before END_OF_PARTITION is the natural place — and
-  the drain commits the event bytes and their following definitions in one
-  write, so every published prefix stays resolvable at chunk granularity.
-  This does not establish crash durability.
+  — the final snapshot before END_OF_PARTITION is the natural place. The
+  deferred drain writes the event bytes first and the defining snapshot in
+  a later write, so a published or tailed prefix MAY hold forward
+  references that stay unresolved until that snapshot arrives; a reader
+  holds them pending and reports any still unresolved at chunk end (lost
+  with a truncated tail). Only a complete chunk guarantees every reference
+  resolves. This does not establish crash durability.
 
 Strings have a defined inline encoding usable as a bounded miss fallback.
 Non-string pooled fields are bare keys — substituting inline bytes would
