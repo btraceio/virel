@@ -382,6 +382,13 @@ def main():
             cases.append(dict(PUBLICATION_BASE, workload='miss', **BURSTY, **{'drain-age-us': 100, 'rotate-us': 500}))
             cases.append(dict(SIGNAL_BASE, workload='miss', **{'producers': 4, 'signal-hz': 5000, 'stack-depth': 1024,
                                                                'rotate-us': 500, 'drain-age-us': 100}))
+            # Forward pool references (spec §4.4): events committed before the snapshots
+            # defining the pooled values they cite, to a file and through a FIFO — every
+            # output independently validated with chunk-scoped resolution.
+            cases.append({'workload': 'handle', 'producers': 4, 'rotate-us': 500, 'deferred-definitions': 1})
+            cases.append(dict(SIGNAL_BASE, workload='miss', **{'producers': 4, 'signal-hz': 5000, 'stack-depth': 512,
+                                                               'rotate-us': 500, 'drain-age-us': 100,
+                                                               'deferred-definitions': 1}))
             sinks = ['streaming-file'] * (len(cases) - 1) + ['streaming-fifo']
             # finalize-on-close: to a file every chunk ends finalized; through a FIFO every
             # chunk stays streaming (the seek fails and is counted)

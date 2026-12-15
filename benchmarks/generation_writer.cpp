@@ -94,6 +94,7 @@ struct Config {
     bool observe_publication=false;
     bool streaming=false; // VIRL streaming chunks (spec §3.9.6): header written once, never patched
     bool finalize_on_close=false; // with streaming: finalize each chunk's header when it closes, if the sink can seek
+    bool deferred=false; // forward pool references (spec §4.4): events committed before the snapshots defining the pooled values they cite
     bool verify=false;
     std::string output;
 };
@@ -545,6 +546,7 @@ int main(int argc,char** argv) try {
         else if(a=="--observe-publication")c.observe_publication=n!=0;
         else if(a=="--streaming")c.streaming=n!=0;
         else if(a=="--finalize-on-close")c.finalize_on_close=n!=0;
+        else if(a=="--deferred-definitions")c.deferred=n!=0;
         else if(a=="--visibility-every")c.visibility_every=n;
         else if(a=="--burst")c.burst=n;
         else if(a=="--drain-age-us")c.drain_age_us=n;
@@ -875,7 +877,8 @@ int main(int argc,char** argv) try {
         };
         // Pass 1 resolves every record to a key (interning raw frames, single
         // writer) and collects keys not yet defined in this chunk; their
-        // definitions are written before pass 2 writes any event. In hybrid mode
+        // definitions are written before pass 2 writes any event (after it with
+        // --deferred-definitions: forward pool references, spec §4.4). In hybrid mode
         // a handler can hit a key only after this thread published its bucket,
         // and this thread finishes the definitions before draining anything else.
         auto drain_lane=[&](Generation& g,size_t id,const LaneBuffer& b,size_t from,size_t limit) {
@@ -906,7 +909,10 @@ int main(int argc,char** argv) try {
                 if(key)define(key);
                 span_keys[records]=key;pos+=length;
             }
-            emit_stacks(g,count);
+            // Definitions before events by default; with --deferred-definitions the
+            // samples are committed first and their stack/method definitions follow
+            // in the next snapshot (forward pool references, spec §4.4).
+            if(!c.deferred)emit_stacks(g,count);
             records=0;
             for(size_t pos=from;pos<limit;++records) {
                 uint16_t prefix=0;std::memcpy(&prefix,b.bytes.get()+pos,2);pos+=2;
@@ -919,6 +925,7 @@ int main(int argc,char** argv) try {
                 }
                 pos+=length;
             }
+            if(c.deferred)emit_stacks(g,count);
         };
         auto pinned=[&](uint64_t token) {
             for(auto& l:lanes)if(l->hazard.load()==token)return true;
@@ -981,7 +988,8 @@ int main(int argc,char** argv) try {
                         discarding[id]=c.drop_buffer_every && drained_buffers++%c.drop_buffer_every==0;
                     }
                     const bool discard=discarding[id];
-                    if(!discard&&sealed)snapshot(g,id,b.referenced.data(),false);
+                    const bool* refdata=nullptr;
+                    if(!discard&&sealed)refdata=b.referenced.data();
                     else if(!discard) {
                         prefix_referenced.fill(false);
                         for(size_t pos=drained[id];pos<limit;) {
@@ -992,8 +1000,13 @@ int main(int argc,char** argv) try {
                             if(key)prefix_referenced[key-1]=true;
                             pos+=length;
                         }
-                        snapshot(g,id,prefix_referenced.data(),false);
+                        refdata=prefix_referenced.data();
                     }
+                    // Definitions precede their events by default. With --deferred-definitions
+                    // the events are committed first and the definitions follow in the next
+                    // snapshot (forward pool references, spec §4.4): both orders are valid
+                    // within the chunk; the flag only swaps the two writes.
+                    if(refdata&&!c.deferred)snapshot(g,id,refdata,false);
                     for(size_t pos=drained[id];pos<limit;) {
                         uint16_t length=0;std::memcpy(&length,b.bytes.data()+pos,2);pos+=2;
                         if(length>128||pos+length>limit)throw std::runtime_error("buffer length");
@@ -1020,7 +1033,10 @@ int main(int argc,char** argv) try {
                         if(tag==2) {
                             auto k=get(p,end);if(k<=id*POOL_CAP||k>id*POOL_CAP+c.capacity)throw std::runtime_error("pool key");key=uint32_t(k-id*POOL_CAP);
                             value=&g.pools[id].entries[key-1].value;
-                            if(!g.emitted[id][key-1])throw std::runtime_error("unpublished definition");
+                            // Deferred mode publishes this definition after the event
+                            // (forward pool references, spec §4.4): the snapshot following
+                            // this drain emits it, so only the key range is checked here.
+                            if(!g.emitted[id][key-1]&&!c.deferred)throw std::runtime_error("unpublished definition");
                             if(p!=end)throw std::runtime_error("pool trailing");
                         }else if(tag==3) {
                             if(get(p,end)!=VALUE_BYTES||end-p!=VALUE_BYTES)throw std::runtime_error("inline");
@@ -1030,10 +1046,13 @@ int main(int argc,char** argv) try {
                             previous[id]=seq;
                             if(std::memcmp(value?value->data():p,values[seq%c.cardinality].data(),VALUE_BYTES))throw std::runtime_error("value");
                             if(seq%17==0&&z!=1)throw std::runtime_error("negative timestamp");
-                            if(key&&!g.emitted[id][key-1])throw std::runtime_error("missing definition");
+                            if(key&&!g.emitted[id][key-1]&&!c.deferred)throw std::runtime_error("missing definition");
                         }
                         sink.write(wire,n);g.body_bytes+=n;++g.accepted;++sink.events;pos+=length;
                     }
+                    // Forward pool references (spec §4.4): definitions of the values the
+                    // just-committed events cite land in the snapshot that follows them.
+                    if(refdata&&c.deferred)snapshot(g,id,refdata,false);
                     drained[id]=limit;
                     publish(g);
                     {
@@ -1178,6 +1197,7 @@ int main(int argc,char** argv) try {
         <<",\"hit_samples\":"<<hit.size()<<",\"miss_samples\":"<<miss.size()<<",\"handoff_samples\":"<<handoff.size()
         <<",\"recording_new_calls\":"<<recording_allocations.load()<<",\"worker_new_calls\":"<<worker_allocations.load()
         <<",\"negative_offsets\":"<<negative_offsets
+        <<",\"deferred_definitions\":"<<(c.deferred?1:0)
         <<",\"signal_hz\":"<<c.signal_hz<<",\"stack_mode\":\""<<c.stack_mode<<"\",\"stack_sharing\":\""<<c.stack_sharing<<"\""
         <<",\"stacks\":"<<c.stacks<<",\"stack_depth\":"<<c.stack_depth<<",\"nodefer\":"<<c.nodefer
         <<",\"signals_sent\":"<<signals_sent<<",\"handler_entries\":"<<lane_entered<<",\"samples_accepted\":"<<lane_accepted

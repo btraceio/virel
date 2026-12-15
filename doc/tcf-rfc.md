@@ -228,7 +228,7 @@ The state byte at offset 64 transitions from 0xff to 0x00 at finalize. A live re
 
 #### 3.9.4 Chunk truncation and recovery
 
-A decoder SHALL scan forward within the stream for the next recognized magic (`FLR\0` or `VIRL`) on structural failure and attach there; in a container written one chunk per record, the next record boundary is the preferred attach point. An unfinalized final chunk ends at the stream end. The reader SHALL consume its content up to the last parseable event. Pool or state incompleteness follows the section 5 snapshot rules. Sync points (section 4.4) delimit the durability horizon of a torn tail.
+A decoder SHALL scan forward within the stream for the next recognized magic (`FLR\0` or `VIRL`) on structural failure and attach there; in a container written one chunk per record, the next record boundary is the preferred attach point. An unfinalized final chunk ends at the stream end. The reader SHALL consume its content up to the last parseable event. Pool or state incompleteness follows the section 5 snapshot rules. A pool reference whose defining snapshot lies in the lost tail reads as unresolved (section 4.4 forward references): reported, not a parse error, and not silently null. Sync points (section 4.4) delimit the durability horizon of a torn tail.
 
 #### 3.9.5 Foreign chunks — resilience to JFR evolution (normative)
 
@@ -242,9 +242,9 @@ This gives structural resilience to any JFR evolution and to future VIREL majors
 
 #### 3.9.6 Streaming chunks and finalization (native only; PROPOSED)
 
-A native chunk header is either streaming (STREAMING set, chunk size 0: the extent runs through END_OF_PARTITION, and a reader skips it by walking events) or finalized (STREAMING clear, chunk size > 0: a reader skips it by its size). A non-zero chunk size is authoritative even while STREAMING is still set. Streaming chunks serve live transport; finalized chunks serve storage and distribution, and producers SHOULD distribute finalized VIRL.
+A native chunk header is either streaming (STREAMING set, chunk size 0: the extent runs through END_OF_PARTITION, and a reader skips it by walking events) or finalized (STREAMING clear, chunk size > 0: a reader skips it by its size). A non-zero chunk size is authoritative even while STREAMING is still set. Streaming chunks serve live transport; finalized chunks serve storage and distribution, and producers SHOULD distribute finalized VIRL. The chunk is the pool/metadata unit, not the visibility unit: events append to the open chunk and a live reader consumes each as it arrives, so a writer MAY publish sample-by-sample; batching (e.g. an upload window of seconds to minutes) is writer/sink policy, not a format requirement, and the only cadence the format asks for is the durability-window SHOULD (section 4.4). Forward pool references (section 4.4) let a streaming writer commit an event before the definitions of the pooled values it cites.
 
-A writer that cannot seek writes streaming chunks. The header is written once and never patched by that writer: chunk size 0, last state snapshot offset 0, duration 0, state 0x00, STREAMING set, FINAL-CHUNK clear; metadata offset, start nanos, start ticks, frequency, and writer id hold their normal values, and the metadata event SHOULD come first. The chunk MUST end with an END_OF_PARTITION event (type id 8). State snapshots chain backward from the last one before END_OF_PARTITION, whose type summary indexes the chunk; the seqlock does not apply. A live reader consumes each event once it is fully present. A streaming chunk without END_OF_PARTITION at end of data is incomplete. JFR annex chunks have no streaming mode.
+A writer that cannot seek writes streaming chunks. The header is written once and never patched by that writer: chunk size 0, last state snapshot offset 0, duration 0, state 0x00, STREAMING set, FINAL-CHUNK clear; metadata offset, start nanos, start ticks, frequency, and writer id hold their normal values, and the metadata event SHOULD come first. The chunk MUST end with an END_OF_PARTITION event (type id 8). State snapshots chain backward from the last one before END_OF_PARTITION, whose type summary indexes the chunk; the seqlock does not apply. A live reader consumes each event once it is fully present — framing and skipping need no pool state; a pooled-field value whose definition has not arrived yet (a forward reference, section 4.4) is held pending and resolves when the defining snapshot is consumed, bounded by the chunk. A streaming chunk without END_OF_PARTITION at end of data is incomplete. JFR annex chunks have no streaming mode.
 
 Finalization turns a complete streaming chunk into a finalized one, in place or on a copy. It writes only header posthoc fields: chunk size, the last state snapshot offset, FINAL-CHUNK on the last chunk of a cleanly ended stream, and, last of all, STREAMING cleared. Duration stays 0 (unknown) unless the finalizer knows it. Event bytes never change, finalization is idempotent, and an incomplete trailing chunk stays streaming (mixed files are valid). A streaming writer that can seek MAY finalize each chunk itself when closing it (finalize-on-close, one header write per chunk, duration filled in); on a non-seekable sink the chunk stays streaming.
 
@@ -339,6 +339,8 @@ Sync points are registered event kinds (module m0) for mid-chunk durability hori
 
 Writers SHOULD write a state snapshot inside a durability window. One example is one second of event time or a few MB. A final state snapshot immediately before `END_OF_PARTITION` makes presence/count definitive for a COMPLETE chunk. A live snapshot is authoritative only through its own offset. Normative readers use sync points only up to the last successfully parsed one.
 
+Forward pool references (native only, ratified 2026-12-15 from early-adopter feedback): an event MAY cite a pool key defined by a LATER state snapshot of the same chunk; by END_OF_PARTITION every key cited in a COMPLETE chunk is defined. A live reader holds such a value pending until the defining snapshot arrives; a reference still unresolved at its chunk's end is reported as unresolved — never silently null — and in a truncated chunk it is lost with the tail (section 3.9.4). The annex stays byte-frozen.
+
 Evidence: ev-content-encodings, ev-framing-constants, ev-validator-jfr-annex, ParserFactory.java:186-276, RecordingInput.java, TimeConverter.java:36-40, find-exec-trace-vocabulary, ev-parser-dynamics, ev-header-checkpoints, ev-parser-unknown-handling.
 
 ## 5. Metadata and type system
@@ -386,6 +388,7 @@ Annex chunks use ids as JFR v2 emits them (small first-come ids). The reserved b
 - Pools are key-to-value tables for pooled typeIds, recorded in checkpoints.
 - Pool validity is chunk-scoped (writer-scoped); a chunk's first checkpoint or complete snapshot bootstraps it. Writers MUST NOT assume validity beyond one chunk.
 - Pool keys are u32; key 0 means null (string POOL-REF, OTLP dictionary index-0 nullability).
+- Forward references (native only): an event may cite a pool key defined by a later state snapshot in the same chunk (section 4.4); validity still ends at the chunk boundary, and a COMPLETE chunk SHOULD define every key it cites.
 - There are no per-writer pool namespaces; writer identity is the chunk header writer-id. Pool partitioning happens at chunk granularity.
 
 ### 5.5 Module ledger — assignments (ratified by proceed)
