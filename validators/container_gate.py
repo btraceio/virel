@@ -23,6 +23,11 @@ Checks:
   6 model  the packed container maps onto doc/tcf-model.avsc and lints clean
   7 kaitai doc/tcf-framing.ksy compiles (KSC=path or kaitai-struct-compiler on PATH, plus the
            kaitaistruct runtime) and its parser agrees with the reference reader; skipped otherwise
+  8 cli    the ./virel launcher: collect labels streams with the input basenames (spec §3.4
+           `label`), ls shows them, extract by label and by stream id is byte-exact; an unknown
+           name is refused without writing output, duplicate basenames force extraction by id,
+           and an all-digit basename is refused so ids and names never overlap; skipped if the
+           launcher is missing
 """
 import hashlib, io, json, os, shutil, struct, subprocess, sys, tempfile, contextlib
 
@@ -386,6 +391,58 @@ def main():
 
     print("7 kaitai")
     kaitai_check(data, r, by_fmt, check, skipped)
+
+    print("8 cli")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cli = os.path.join(root, "virel")
+    if not os.access(cli, os.X_OK):
+        skipped.append(("cli", f"{cli} missing or not executable"))
+    else:
+        def run(*args):
+            return subprocess.run([cli, *args], capture_output=True, text=True)
+        a = os.path.join(WORK, "notes-a.txt"); open(a, "wb").write(b"stream A\n")
+        b = os.path.join(WORK, "notes-b.txt"); open(b, "wb").write(b"stream B\n")
+        packed = os.path.join(WORK, "named.virel")
+        res = run("collect", packed, "x-notes:" + a, "x-notes:" + b)
+        check("collect: exit 0", res.returncode == 0, res.stderr)
+        # the names come from the basenames, so they are distinct by construction
+        listed = run("ls", packed)
+        check("ls: both basenames shown as labels",
+              "label=notes-a.txt" in listed.stdout and "label=notes-b.txt" in listed.stdout,
+              listed.stdout)
+        for name, src in (("notes-a.txt", a), ("notes-b.txt", b)):
+            got = os.path.join(WORK, "by-name.bin")
+            rn = run("extract", packed, name, got)
+            exact = rn.returncode == 0 and open(got, "rb").read() == open(src, "rb").read()
+            check(f"extract by name {name!r}: byte-exact", exact, rn.stderr)
+        r = vc.ContainerReader(open(packed, "rb").read())
+        for st in sorted(r.streams.values(), key=lambda s: s.sid):
+            got = os.path.join(WORK, "by-id.bin")
+            ri = run("extract", packed, str(st.sid), got)
+            exact = ri.returncode == 0 and open(got, "rb").read() == r.extract(st.sid)
+            check(f"extract by id {st.sid}: byte-exact", exact, ri.stderr)
+        miss = os.path.join(WORK, "missing.bin")
+        bad = run("extract", packed, "no-such-name", miss)
+        check("extract: unknown name refused, no output written",
+              bad.returncode != 0 and not os.path.exists(miss), bad.stderr)
+        d1 = os.path.join(WORK, "dup1"); d2 = os.path.join(WORK, "dup2")
+        os.mkdir(d1); os.mkdir(d2)
+        same = os.path.join(d1, "notes.txt"); open(same, "wb").write(b"one\n")
+        same2 = os.path.join(d2, "notes.txt"); open(same2, "wb").write(b"two\n")
+        dup = os.path.join(WORK, "dup.virel")
+        rd = run("collect", dup, "x-notes:" + same, "x-notes:" + same2)
+        rdup = vc.ContainerReader(open(dup, "rb").read())
+        ids = sorted(s.sid for s in rdup.streams.values() if s.get("label") == "notes.txt")
+        amb = run("extract", dup, "notes.txt", miss)
+        byid = run("extract", dup, str(ids[0]), os.path.join(WORK, "dup-by-id.bin"))
+        check("duplicate basenames: collect ok, extract by name refused, by id still exact",
+              rd.returncode == 0 and len(ids) == 2 and amb.returncode != 0 and not os.path.exists(miss)
+              and byid.returncode == 0 and open(os.path.join(WORK, "dup-by-id.bin"), "rb").read() == b"one\n",
+              amb.stderr)
+        num = os.path.join(WORK, "7"); open(num, "wb").write(b"seven\n")
+        rej = os.path.join(WORK, "num.virel")
+        rn = run("collect", rej, "x-notes:" + num)
+        check("collect: all-digit basename refused", rn.returncode != 0 and not os.path.exists(rej), rn.stderr)
 
     print("GATE 6:", "PASSED" if ok else "FAILED", "(skipped: " + ", ".join(s for s, _ in skipped) + ")" if skipped else "")
     return 0 if ok else 1

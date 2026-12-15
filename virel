@@ -1,0 +1,4 @@
+#!/bin/sh
+# virel — launcher for the reference CLI in validators/virel_container.py.
+# Works from any directory; paths stay relative to the caller.
+exec python3 -B "$(dirname "$0")/validators/virel_container.py" "$@"
