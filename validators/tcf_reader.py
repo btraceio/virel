@@ -27,6 +27,17 @@ class ModelComposite(dict):
     def __init__(self, out, fl):
         super().__init__(out); self.model_fields = fl
 
+class PendingRef:
+    """A forward pool reference (spec §4.4/§5.4): the defining state snapshot may
+    follow the event that cites the key. Resolved at chunk end; a reference still
+    unresolved then (a truncated chunk's lost definitions, spec §3.9.4) is reported
+    explicitly — never silently null."""
+    __slots__ = ("type_id", "key")
+    def __init__(self, type_id, key):
+        self.type_id, self.key = type_id, key
+    def __repr__(self):
+        return f"(@pending poolref type {self.type_id} key {self.key})"
+
 # ---------- chunk extent (spec §3.9, §3.9.6) ----------
 
 def walk_streaming_chunk(d, pos):
@@ -188,6 +199,8 @@ class Reader:
         self.meta_encoding = 0
         self.types = {}
         self.pools = defaultdict(dict)      # type_id -> {key: value}
+        self.pending_refs = []               # this chunk's forward references (spec §4.4)
+        self.unresolved_refs = []            # (type_id, key) still unresolved at chunk end
         self.stats = defaultdict(int)       # type name -> event count
         self.event_bytes = defaultdict(int) # typeId -> parsed payload bytes (size accounting per event)
         self.locks = {}                     # typeId -> (has_duration, has_thread, has_stack) — inferred once, verified always
@@ -234,8 +247,13 @@ class Reader:
         if tag == 1: return ""
         if tag == 2:
             key = cur.varint()                             # resolve against the string type's pool
-            if f is not None and f.type_id in self.pools:
-                return self.pools[f.type_id].get(key)
+            if f is not None:
+                pool = self.pools.get(f.type_id)
+                if pool is not None and key in pool:
+                    return pool[key]
+                pr = PendingRef(f.type_id, key)             # forward reference (spec §4.4): the
+                self.pending_refs.append(pr)               # definition may arrive in a later snapshot
+                return pr
             return ("@poolref", key)
         if tag == 3:
             n = cur.varint(); return cur.bytes_(n).decode("utf-8", "replace")
@@ -373,6 +391,45 @@ class Reader:
         return cur.pos == walk_end
 
 
+    def resolve_pending(self):
+        """Resolve this chunk's forward pool references (spec §4.4/§5.4): a
+        definition may arrive in any later state snapshot of the same chunk.
+        A reference still unresolved at chunk end becomes an explicit
+        ('@unresolved', type_id, key) marker — reported, never silently null
+        (a truncated chunk's lost definitions, spec §3.9.4). Resolution is
+        chunk-scoped: later chunks never satisfy an earlier chunk's refs."""
+        if not self.pending_refs:
+            return
+        resolved = {}
+        for pr in self.pending_refs:
+            pool = self.pools.get(pr.type_id)
+            if pool is not None and pr.key in pool:
+                resolved[id(pr)] = pool[pr.key]
+            else:
+                resolved[id(pr)] = ("@unresolved", pr.type_id, pr.key)
+                self.unresolved_refs.append((pr.type_id, pr.key))
+        def fix(o):
+            if isinstance(o, PendingRef):
+                return resolved[id(o)]
+            if isinstance(o, ModelComposite):
+                for k in list(o.keys()): o[k] = fix(o[k])
+                for fld in o.model_fields:
+                    fld["value"]["v"] = fix(fld["value"]["v"])
+                return o
+            if isinstance(o, dict):
+                for k in list(o.keys()): o[k] = fix(o[k])
+                return o
+            if isinstance(o, list):
+                for i in range(len(o)): o[i] = fix(o[i])
+                return o
+            return o
+        self.records[:] = [(t, s, d, fix(v)) for (t, s, d, v) in self.records]
+        for model_ in self.state_snapshot_models:
+            for pool in model_["pools"]:
+                for entry in pool["entries"]:
+                    entry["value"]["v"] = fix(entry["value"]["v"])
+        self.pending_refs = []
+
     def tname(self, tid):
         ty = self.types.get(tid); return ty.name if ty else f"#{tid}"
 
@@ -464,6 +521,7 @@ class Reader:
                 # event walk (pool + metadata + user events), strict accounting
                 self.walk_events(Cursor(data, pos + hdr_size), pos, hdr_size, pos + size,
                                  kind == "native")
+                self.resolve_pending()   # chunk-scoped forward pool references (spec §4.4)
                 self.chunks += 1
                 if self.record:
                     meta_model = None
@@ -498,7 +556,7 @@ class Reader:
 
 def self_test():
     """Native-draft parsing, foreign bridging, and the type-summary flag."""
-    import io
+    import contextlib, io
     buf = bytearray()
     def emit_native():
         start = len(buf)
@@ -524,9 +582,11 @@ def self_test():
     emit_native()
     # one event: typeId=2 (dyn), dur absent, int+string-pool fields
     def leb(v):
-        out = bytearray([v & 0x7F]); v >>= 7
-        while v: out.append(0x80 | (v & 0x7F)); v >>= 7
-        return bytes(out)
+        out = bytearray()                     # LEB128: continuation bit on every byte but the last
+        while True:
+            b = v & 0x7F; v >>= 7
+            if v: out.append(b | 0x80)
+            else: out.append(b); return bytes(out)
     payload = leb(420) + leb(1) + b"x"     # [int 420][tag3 len1 "x"]
     emit_event(2, payload)
     struct.pack_into(">q", buf, 8, len(buf))
@@ -552,9 +612,68 @@ def self_test():
     # truncated tail instead of raising
     r2 = Reader(); r2.run(bytes(buf[:-3]))
     print(f"selftest truncated tail: spans {len(r2.truncated_spans)}")
+    # forward pool references (spec §4.4/§5.4, ratified 2026-12-15): an event
+    # cites string key 1 BEFORE the state snapshot defining it; resolution is
+    # chunk-scoped, and a definition that never arrives is reported, not nulled.
+    strs = ["root", "metadata", "class", "field", "name", "id", "superType",
+            "jdk.jfr.Event", "virel.String", "virel.test.event", "label", "2", "7"]
+    def elem(name_i, attrs, children):
+        out = leb(name_i) + leb(len(attrs))
+        for (an, av) in attrs: out += leb(an) + leb(av)
+        out += leb(len(children))
+        return out + b"".join(children)
+    ix = lambda s: strs.index(s)
+    cls_str = elem(ix("class"), [(ix("name"), ix("virel.String")), (ix("id"), ix("7"))], [])
+    cls_ev = elem(ix("class"), [(ix("name"), ix("virel.test.event")), (ix("id"), ix("2")),
+                                 (ix("superType"), ix("jdk.jfr.Event"))],
+                  [elem(ix("field"), [(ix("name"), ix("label")), (ix("class"), ix("7"))], [])])
+    mpayload = leb(len(strs)) + b"".join(bytes([3]) + leb(len(s.encode())) + s.encode() for s in strs) \
+        + elem(ix("root"), [], [elem(ix("metadata"), [], [cls_str, cls_ev])])
+    fbuf = bytearray()
+    def femit(tid, payload):
+        body = bytes([tid]) + payload
+        def varint(v):
+            out = bytearray()                # LEB128: continuation bit on every byte but the last
+            while True:
+                b = v & 0x7F; v >>= 7
+                if v: out.append(b | 0x80)
+                else: out.append(b); return bytes(out)
+        n = len(body) + 1                       # size includes its own varint width
+        pre = varint(n)
+        while len(pre) + len(body) != n:        # re-encode until the width is self-consistent
+            n = len(pre) + len(body); pre = varint(n)
+        fbuf.extend(pre + body)
+    hdr = bytearray(76)
+    hdr[0:4] = MAGIC_NATIVE; struct.pack_into(">HH", hdr, 4, 0, 1)
+    struct.pack_into(">q", hdr, 24, 76)                # metadata event: first event
+    struct.pack_into(">q", hdr, 32, 1720000000000000000)
+    struct.pack_into(">q", hdr, 48, 400); struct.pack_into(">q", hdr, 56, 4000000000)
+    struct.pack_into(">H", hdr, 66, 0x80 << 8)
+    struct.pack_into(">Q", hdr, 68, 0xA5A5BEEF12345679)
+    fbuf.extend(hdr)
+    femit(0, leb(0) + leb(0) + leb(1) + bytes([0]) + mpayload)   # preamble + xml-v2 envelope
+    femit(2, leb(500) + bytes([2]) + leb(1))                    # label = POOL-REF key 1 (forward)
+    before_snap = len(fbuf)
+    femit(1, leb(0) + leb(0) + leb(0) + bytes([1]) + leb(1) + leb(7) + leb(1)
+          + leb(1) + bytes([3]) + leb(4) + b"late")             # defines key 1 later
+    struct.pack_into(">q", fbuf, 8, len(fbuf))
+    r3 = Reader(); r3.record = True
+    with contextlib.redirect_stdout(io.StringIO()):
+        r3.run(bytes(fbuf))
+    # truncated variant: the defining snapshot lies in the lost tail (spec §3.9.4)
+    r4 = Reader(); r4.record = True
+    with contextlib.redirect_stdout(io.StringIO()):
+        r4.run(bytes(fbuf[:before_snap]))
+    fwd_ok = (not r3.unresolved_refs and len(r3.records) == 1
+              and r3.records[0][3]["label"] == "late"
+              and r4.unresolved_refs == [(7, 1)]
+              and r4.records[0][3]["label"] == ("@unresolved", 7, 1))
+    print(f"selftest forward pool refs: resolved {r3.records[0][3]['label']!r}, "
+          f"truncated -> {r4.records[0][3]['label']!r}")
     return (r.chunks == 2 and len(r.foreign_spans) == 1
             and r.stats["<state-snapshot>"] == 1
-            and r2.chunks == 2 and len(r2.truncated_spans) == 1)
+            and r2.chunks == 2 and len(r2.truncated_spans) == 1
+            and fwd_ok)
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest":

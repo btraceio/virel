@@ -45,6 +45,7 @@ def fixture(index):
 
 def validate(path, row):
     data = Path(path).read_bytes()
+    deferred = bool(row.get('deferred_definitions'))
     pos = chunks = events = definitions = negatives = samples = stacks = methods = 0
     previous, sample_previous = {}, {}
     values = [fixture(i) for i in range(row['cardinality'])]
@@ -123,6 +124,7 @@ def validate(path, row):
         event_count = sample_events = 0
         final_summary = None
         defined_methods, defined_stacks = set(), set()
+        forward_stacks = set()   # deferred mode: stack keys cited before their definition (spec 4.4)
         while cursor.pos < size:
             offset = cursor.pos
             length, tid = cursor.varint(), cursor.varint()
@@ -175,7 +177,13 @@ def validate(path, row):
                 event_count += 1
             elif tid == SAMPLE_TYPE:
                 cursor.varint(); cursor.varint(); cursor.varint()
-                if cursor.varint() not in defined_stacks:
+                key = cursor.varint()
+                if deferred:
+                    # Forward pool references (spec 4.4): the stack definition may arrive
+                    # in a later snapshot of the same chunk; chunk-end check below.
+                    if key not in defined_stacks:
+                        forward_stacks.add(key)
+                elif key not in defined_stacks:
                     raise RuntimeError('sample before its stack definition')
                 sample_events += 1
             elif tid == 8:
@@ -187,6 +195,8 @@ def validate(path, row):
         if ((not streaming and previous_snapshot != last_snapshot) or final_summary is None or event_count != count
                 or sample_events != sample_count):
             raise RuntimeError('summary discoverability')
+        if deferred and not forward_stacks <= defined_stacks:
+            raise RuntimeError('forward stack reference unresolved at chunk end (spec 4.4)')
         samples += sample_count
         definitions += sum(len(p['entries']) for s in reader.state_snapshot_models for p in s['pools'] if p['typeId'] == 101)
         events += count

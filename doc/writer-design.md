@@ -28,6 +28,21 @@ production mechanism (the benchmark's committed-prefix drain is one
 candidate), and the interaction with live-header publication and loss
 markers.
 
+**Forward pool references are legal within a chunk.** A writer may commit
+an event before the definitions of the pooled values it cites — the
+definitions must still arrive in the same chunk, for which the final snapshot
+before END_OF_PARTITION is the natural place. Ratified 2026-12-15 from
+early-adopter feedback: a Ruby streaming writer wants to emit a sample the
+moment it is taken and intern its strings into a later snapshot (a
+"delayed string table"), rather than hold the sample until the string
+bytes are written. The reference writer gained `--deferred-definitions`,
+and the reference reader resolves forward references at chunk end and
+reports still-unresolved ones (truncated tails), never silently null. This
+loosens the earlier reader-visibility constraint in the open generation
+proposal below. On the wire it changes nothing about buffering either way:
+the chunk is the pool unit, not the visibility unit, so sample-by-sample
+streaming needs no one-minute-style hold.
+
 **Signal-handler recording uses per-thread lanes and the S3 stack table.**
 Profiling samples may be recorded from async signal handlers (Linux, macOS;
 not Windows). A handler runs on the thread it interrupts, so it must never
@@ -116,8 +131,13 @@ Pool rules the proposal would carry (all still to resolve):
 - Definitions are retained independently of buffer delivery: if buffer A
   introduces a key and buffer B references it, dropping A must not discard
   B's only definition, including composite-pool dependencies.
-- Reader visibility: make required definitions discoverable before event
-  bytes are committed. This does not establish crash durability.
+- Reader visibility: definitions MAY be committed after the events that
+  reference them (forward pool references, ratified from early-adopter
+  feedback; spec §4.4/§5.4). A definition must still land in the same chunk
+  — the final snapshot before END_OF_PARTITION is the natural place — and
+  the drain commits the event bytes and their following definitions in one
+  write, so every published prefix stays resolvable at chunk granularity.
+  This does not establish crash durability.
 
 Strings have a defined inline encoding usable as a bounded miss fallback.
 Non-string pooled fields are bare keys — substituting inline bytes would

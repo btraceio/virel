@@ -32,7 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "benchmarks"))
 import virel_container as vc
-from tcf_reader import Reader, chunk_extent
+from tcf_reader import Cursor, Reader, chunk_extent
 from validate_generation_output import validate
 
 KEEP_WORK = bool(os.environ.get("VIREL_GATE_WORK"))
@@ -61,6 +61,76 @@ def chunks_of(data):
         out.append((p, n, ok))
         p += n
     return out
+
+def forward_reference_counts(data):
+    """Walk every chunk the way validate_generation_output does and count forward pool
+    references (spec §4.4): bench events citing a 101-pool label key not defined at or
+    before them, and samples citing a 103-pool stack key not defined at or before them.
+    Returns the counts and a live-tail cut point (event_end, definition_offset) for the
+    first label forward reference, resolved when its definition arrives later in the
+    same chunk — a view cut between the two must leave the reference explicitly
+    unresolved (reported, not a parse error)."""
+    from validate_generation_output import EVENT_TYPE, SAMPLE_TYPE
+    fwd_labels = fwd_stacks = 0
+    cut = None
+    pending = None   # (absolute end offset, pool key) of the first forward label event
+    pos = 0
+    while pos < len(data):
+        size, _complete = chunk_extent(data, pos)
+        chunk = data[pos:pos + size]
+        cursor = Cursor(chunk, 76)
+        labels, stacks = set(), set()
+        pending = None   # chunk-scoped: a later chunk's definitions never resolve it (spec §5.4)
+        while cursor.pos < size:
+            offset = cursor.pos
+            length, tid = cursor.varint(), cursor.varint()
+            end = offset + length
+            if tid == 1:
+                cursor.varint(); cursor.varint()
+                cursor.s64()
+                flags = cursor.u1()
+                if flags & 0x80:
+                    cursor.varint(); entries = cursor.varint()
+                    [(cursor.varint(), cursor.varint()) for _ in range(entries)]
+                for _ in range(cursor.varint()):
+                    pool_type, entries = cursor.varint(), cursor.varint()
+                    for _ in range(entries):
+                        key = cursor.varint()
+                        if pool_type == 101:
+                            cursor.u1(); skip = cursor.varint(); cursor.pos += skip
+                            if pending is not None and key == pending[1] and cut is None:
+                                cut = (pending[0], pos + offset)   # this key's definition arrives now
+                            labels.add(key)
+                        elif pool_type == 102:
+                            cursor.u1(); skip = cursor.varint(); cursor.pos += skip
+                        elif pool_type == 103:
+                            for _ in range(cursor.varint()): cursor.varint(); cursor.varint()
+                            stacks.add(key)
+                        else:
+                            raise RuntimeError(f'unexpected pool type {pool_type}')
+                if cursor.pos != end:
+                    raise RuntimeError('snapshot pool bounds')
+            elif tid == EVENT_TYPE:
+                cursor.varint(); cursor.varint(); cursor.varint()
+                tag = cursor.u1()
+                if tag == 2:
+                    key = cursor.varint()
+                    if key not in labels:
+                        fwd_labels += 1
+                        if pending is None:
+                            pending = (pos + end, key)
+                elif tag == 3:
+                    skip = cursor.varint(); cursor.pos += skip
+                elif tag not in (0, 1):
+                    raise RuntimeError(f'unexpected string tag {tag}')
+            elif tid == SAMPLE_TYPE:
+                cursor.varint(); cursor.varint(); cursor.varint()
+                if cursor.varint() not in stacks:
+                    fwd_stacks += 1
+            cursor.pos = end
+        pos += size
+    return fwd_labels, fwd_stacks, cut
+
 
 def read_quiet(data):
     rd = Reader(); rd.record = True
@@ -265,7 +335,49 @@ def main():
           f"({open_tail} also with an open streaming tail); no invalid header state, no crash",
           views > 5 and mixed > 0 and not invalid and not crashes, f"invalid={invalid} crashes={crashes}")
 
-    print("8 kaitai")
+    print("8 deferred")
+    # Forward pool references (spec §4.4, §5.4): --deferred-definitions commits events
+    # before the snapshots defining the pooled values they cite. The wire really carries
+    # them in that order, the output validates, the reader resolves every reference at
+    # chunk end, and a live-tail view cut between an event and its definitions reports
+    # the references as explicitly unresolved instead of failing or nulling them.
+    def_path = os.path.join(WORK, "deferred.virl")
+    rc4, out4, err4 = through_fifo([exe] + ARGS + ["--streaming", "1", "--deferred-definitions", "1"], def_path)
+    check("deferred: writer completes through a FIFO with --deferred-definitions", rc4 == 0, err4[-200:])
+    drow = json.loads(out4) if rc4 == 0 else {}
+    ddata = open(def_path, "rb").read() if rc4 == 0 else b""
+    try:
+        res = validate(def_path, drow)
+        check(f"deferred: validator passes with chunk-scoped resolution "
+              f"({res['chunks']} chunks, {res['committed']} events, {res['samples']} samples)", True)
+    except Exception as e:
+        check("deferred: validator passes with chunk-scoped resolution", False, repr(e))
+    try:
+        nl, ns, cut = forward_reference_counts(ddata)
+        check(f"deferred: the wire carries the references forward ({nl} label refs, {ns} stack refs)",
+              bool(drow.get("deferred_definitions")) and nl > 0 and ns > 0 and cut is not None,
+              f"nl={nl} ns={ns} cut={cut}")
+    except Exception as e:
+        check("deferred: the wire carries the references forward", False, repr(e))
+        cut = None
+    rd = read_quiet(ddata)
+    check(f"deferred: reader resolves every forward reference at chunk end ({rd.chunks} chunks)",
+          rd.chunks == drow.get("chunks") and not rd.foreign_spans and not rd.unresolved_refs,
+          f"unresolved={rd.unresolved_refs[:3]}")
+    if cut is not None:
+        event_end, definition_at = cut
+        view = read_quiet(ddata[:event_end + (definition_at - event_end) // 2])
+        unresolved_labels = [r[3]["label"] for r in view.records
+                              if isinstance(r[3].get("label"), tuple) and r[3]["label"][0] == "@unresolved"]
+        check("deferred: a live tail cut between an event and its definitions parses and "
+              "reports the reference unresolved (never null, never a parse error)",
+              bool(view.unresolved_refs) and bool(unresolved_labels),
+              f"unresolved={len(view.unresolved_refs)} labels={unresolved_labels[:2]}")
+    else:
+        check("deferred: a live tail cut between an event and its definitions reports unresolved", False,
+              "no cut point found")
+
+    print("9 kaitai")
     ksc = os.environ.get("KSC") or shutil.which("kaitai-struct-compiler")
     try:
         import kaitaistruct

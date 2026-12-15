@@ -633,7 +633,9 @@ size is absent (final chunk never finalized) ends at stream end; its
 content up to the last parseable event SHALL be consumed; pool/state
 incompleteness follows §5's snapshot rules within the truncated range.
 Sync points (§4.4) delimit the durability horizon a consumer may rely on
-when the tail is torn.
+when the tail is torn. A pool reference whose defining snapshot lies in
+the lost tail reads as unresolved (§4.4 forward references): reported,
+not a parse error, and not silently null.
 
 #### 3.9.5 Foreign chunks — resilience to JFR evolution (normative)
 
@@ -680,6 +682,17 @@ sockets, append-only uploads). Finalized chunks serve storage and
 distribution. Producers SHOULD distribute finalized VIRL; streaming VIRL is
 for when streaming is requested.
 
+**Streaming granularity.** The chunk is the pool/metadata unit, not the
+visibility unit: events append to the open chunk and a live reader consumes
+each as it arrives, so a writer MAY publish sample-by-sample. Batching
+(e.g. seconds-to-minutes upload windows) is writer/sink policy, not a
+format requirement; the only cadence the format asks for is the
+durability-window SHOULD (§4.4). What rotation costs — repeated metadata
+and pool snapshots (find-rotation-amortization) — is a writer sizing
+decision, and forward pool references (§4.4) let a streaming writer commit
+an event the moment it is recorded and the definitions of the values it
+cites in a later snapshot, instead of holding the event back.
+
 **Writing streaming chunks.** A writer that cannot seek writes them:
 
 - The streaming writer writes the header once and never patches it: `chunk size` = 0, last
@@ -696,8 +709,12 @@ for when streaming is requested.
   END_OF_PARTITION, and that snapshot's type summary (§4.4) is the chunk's
   index. The seqlock (§3.9.3) does not apply.
 - **Live reading**: a reader tailing a growing streaming chunk consumes each
-  event once its full size is present. An incomplete event at end of data
-  means "wait" for a live reader and "truncated" otherwise.
+  event once its full size is present — framing and skipping need no pool
+  state. A pooled-field value whose definition has not arrived yet (a
+  forward reference, §4.4) is held pending and resolves when the defining
+  snapshot is consumed; pending resolution is bounded by the chunk
+  (`END_OF_PARTITION`). An incomplete event at end of data means "wait" for
+  a live reader and "truncated" otherwise.
 - **Truncation**: a streaming chunk without END_OF_PARTITION at end of data
   is incomplete; its parseable events are consumed (§3.9.4). There is no
   FINAL-CHUNK marker: a stream ends cleanly when its last chunk is complete.
@@ -860,6 +877,20 @@ carry ANY subset of the chunk's pools.
   delta chains backward. Annex-compatible by construction: JFR v2
   already writes multiple delta-chained checkpoint events per chunk
   (in-band header checkpoints).
+- **Forward pool references (native only, ratified 2026-12-15 from
+  early-adopter feedback)**: in a native chunk an event MAY cite a pool
+  key whose definition arrives in a LATER state snapshot of the same
+  chunk — a streaming writer may publish an event before the definitions
+  of the pooled values it cites (the adopter's "delayed string table":
+  reserve the key, emit the string later). Definitions still MUST land in
+  the same chunk: by `END_OF_PARTITION` every key cited in a COMPLETE
+  chunk is defined (the final pre-`END_OF_PARTITION` snapshot is the
+  natural place). A live reader consumes an event's framing (size walk,
+  skip) with no pool state and MAY hold a cited pooled-field value pending
+  until the defining snapshot arrives; a reference still unresolved at
+  its chunk's end is reported as unresolved — never silently null — and
+  in a truncated chunk it is lost with the tail (§3.9.4). The annex stays
+  byte-frozen: annex decode follows v2 semantics unchanged.
 - Per-pool state snapshots double as sync points: partial-write recovery
   granularity improves (a mid-pool flush crash loses only up to the
   last pool event).
@@ -963,6 +994,10 @@ for the annex too.
   beyond the chunk.
 - Keys: u32; 0 = null (mirrors string POOL-REF and OTLP dictionary index-0
   nullability).
+- **Forward references (native only)**: an event may cite a pool key
+  defined by a later state snapshot in the same chunk (§4.4); validity
+  still ends at the chunk boundary — a definition in a LATER chunk never
+  satisfies a reference. A COMPLETE chunk SHOULD define every key it cites.
 - No per-writer pool namespaces (ruled out); writer identity is the chunk
   header writer-id; partitioning happens at chunk granularity.
 
