@@ -15,8 +15,15 @@ record boundaries (spec §3.4.3, informative) and never change the bytes.
 CLI:
   virel_container.py collect OUT FORMAT:PATH [FORMAT:PATH ...]   (FORMAT = format id)
   virel_container.py ls FILE
-  virel_container.py extract FILE STREAM_ID OUT
+  virel_container.py extract FILE STREAM_ID|NAME OUT
   virel_container.py finalize VIRL [OUT]     (in place without OUT; spec §3.9.6)
+
+collect labels each stream with its input file's basename (spec §3.4 key
+`label`, human-readable name); ls shows it and extract accepts it as a
+selector. All-digit basenames are refused: an all-digit extract argument
+always means a stream id, never a name. Names are not required unique by
+the format; extract by name refuses an ambiguous match instead of picking
+silently.
 """
 import os, struct, sys
 
@@ -665,7 +672,13 @@ def _main(argv):
         inputs = []
         for spec in argv[2:]:
             fmt, path = spec.split(":", 1)
-            inputs.append((fmt, open(path, "rb").read(), [("source", os.path.abspath(path))]))
+            name = os.path.basename(path)
+            if name.isdigit():
+                print(f"collect: {name!r} looks like a stream id; rename the file "
+                      f"or extract would never reach it by name", file=sys.stderr)
+                return 1
+            inputs.append((fmt, open(path, "rb").read(),
+                           [("source", os.path.abspath(path)), ("label", name)]))
         collect(argv[1], inputs)
         return 0
     if len(argv) in (2, 3) and argv[0] == "finalize":
@@ -681,14 +694,34 @@ def _main(argv):
         print(f"container id {r.container_id:#x} clean={r.clean} records={len(r.records)} damaged={r.damaged}")
         for sid, st in sorted(r.streams.items()):
             n = sum(x.payload_end - x.payload_start for x in st.data)
+            label = st.get("label")
+            lab = f" label={label}" if label is not None else ""
             print(f"  stream {sid}: format={st.fmt} framing={st.framing} records={len(st.data)} bytes={n} "
-                  f"complete={st.complete()} gaps={st.gaps()} errors={st.errors}")
+                  f"complete={st.complete()} gaps={st.gaps()} errors={st.errors}{lab}")
         for e in r.errors + r.verify_manifest():
             print("  !", e)
         return 0
     if len(argv) == 4 and argv[0] == "extract":
         r = ContainerReader(open(argv[1], "rb").read())
-        out = r.extract(int(argv[2]))
+        sel = argv[2]
+        if sel.isdigit():
+            sid = int(sel)
+            if sid not in r.streams:
+                print(f"extract: no stream {sid}", file=sys.stderr)
+                return 1
+        else:
+            hits = sorted(st.sid for st in r.streams.values() if st.get("label") == sel)
+            if not hits:
+                names = sorted({st.get("label") for st in r.streams.values() if st.get("label") is not None})
+                print(f"extract: no stream named {sel!r}" +
+                      ("; labels: " + ", ".join(names) if names else ""), file=sys.stderr)
+                return 1
+            if len(hits) > 1:
+                print(f"extract: {hits} are all named {sel!r}; extract by stream id",
+                      file=sys.stderr)
+                return 1
+            sid = hits[0]
+        out = r.extract(sid)
         if isinstance(out, list):
             os.makedirs(argv[3], exist_ok=True)
             for i, doc in enumerate(out):

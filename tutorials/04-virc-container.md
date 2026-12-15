@@ -19,9 +19,15 @@ python3 -B validators/virel_container.py collect /tmp/demo.virc \
 
 `collect` accepts any `FORMAT:PATH` pairs; format ids are the registry of
 spec §3.4.1 (`virel`, `jfr`, `go-trace`, `perfetto`, `otlp-traces`, ...),
-and `x-...` ids are private. Real collectors pack a JVM's `.jfr`, a Go
-trace and native streams the same way — see gate 6, which does exactly that
-with real inputs.
+and `x-...` ids are private. Each stream is labelled with its input file's
+basename (the spec §3.4 `label` key): naming the file names the stream. Real
+collectors pack a JVM's `.jfr`, a Go trace and native streams the same way —
+see gate 6, which does exactly that with real inputs.
+
+The label is optional for the format — an unnamed stream reads and extracts
+the same as before — but `collect` always sets it from the basename, and
+refuses an all-digit basename (like `7`): extract arguments that are all
+digits always mean a stream id, never a label.
 
 ## Look inside
 
@@ -31,8 +37,8 @@ python3 -B validators/virel_container.py ls /tmp/demo.virc
 
 ```
 container id 0xb71fbdb7b0902c7 clean=True records=6 damaged=[]
-  stream 1: format=virel framing=stream records=1 bytes=9245 complete=True gaps=[] errors=[]
-  stream 2: format=x-notes framing=stream records=1 bytes=28 complete=True gaps=[] errors=[]
+  stream 1: format=virel framing=stream records=1 bytes=9245 complete=True gaps=[] errors=[] label=demo.virl
+  stream 2: format=x-notes framing=stream records=1 bytes=28 complete=True gaps=[] errors=[] label=notes.txt
 ```
 
 Each stream got an id, a format label and a completeness verdict. The
@@ -40,7 +46,11 @@ container did not parse a single payload byte to produce this.
 
 ## Extract byte-exactly
 
+Extract accepts a stream id or a label:
+
 ```sh
+python3 -B validators/virel_container.py extract /tmp/demo.virc notes.txt /tmp/out.txt
+# or, equivalently, by id:
 python3 -B validators/virel_container.py extract /tmp/demo.virc 2 /tmp/out.txt
 cmp /tmp/notes.txt /tmp/out.txt && echo byte-exact
 ```
@@ -48,6 +58,12 @@ cmp /tmp/notes.txt /tmp/out.txt && echo byte-exact
 ```
 byte-exact
 ```
+
+Labels are not required unique by the format: two streams may share a label
+(two `notes.txt` from different directories). Extracting by such a label
+fails and prints the matching stream ids; extract by id instead — it never
+silently picks one. An unknown label fails the same way, listing the labels
+the container has.
 
 Extraction of stream 1 returns the original `.virl` file, byte for byte —
 which means the container is a zero-conversion migration path: an existing
