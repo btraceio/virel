@@ -332,7 +332,16 @@ def main():
     check(f"truncation at {len(data) // step + 2} offsets: no crash, prefixes byte-exact, never clean",
           crashes == 0 and prefix_bad == 0, f"crashes={crashes} prefix_bad={prefix_bad}")
     datas = [x for x in r.records if x.kind == vc.KIND_DATA]
-    victim = datas[len(datas) // 2]
+    # gaps() reports only missing sequences below the stream's top, so a victim
+    # that is the last record of its stream would leave no gap when dropped and
+    # the expectation below would flake. Restrict the victim to records with a
+    # successor in their stream; per-stream sequences are dense counters, so any
+    # such record yields exactly one gap at its sequence.
+    last_seq = {}
+    for x in datas:
+        last_seq[x.stream_id] = max(last_seq.get(x.stream_id, x.sequence), x.sequence)
+    cands = [x for x in datas if x.sequence != last_seq[x.stream_id]]
+    victim = cands[len(cands) // 2]
     broken = bytearray(data); broken[victim.offset + 9] ^= 0xFF         # inside the static part
     rb = vc.ContainerReader(bytes(broken))
     vst = rb.streams[victim.stream_id]
